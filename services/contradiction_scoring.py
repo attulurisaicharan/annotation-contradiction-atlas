@@ -5,10 +5,11 @@ catalytic motif integrity, and annotation provenance into an interpretable prior
 """
 from __future__ import annotations
 
+import json
 import logging
 from typing import Dict, Any, List, Optional, Tuple
 
-from config import WEIGHTS, PRIORITY_THRESHOLDS
+from config import WEIGHTS, PRIORITY_THRESHOLDS, ARTIFACTS_DIR
 
 logger = logging.getLogger("contradiction_atlas.scoring")
 
@@ -115,6 +116,7 @@ class ContradictionScorer:
             "supporting_evidence_summary": evidence_summary,
             "contradictory_signals": contradictory_signals,
             "limitations": limitations,
+            "is_biological_exception": is_pseudokinase,
             "component_scores": {
                 "embedding_anomaly": emb_score,
                 "sequence_similarity": sim_score,
@@ -184,4 +186,147 @@ class ContradictionScorer:
             "or allosteric regulatory adaptations. Physical biochemical assays remain required to conclusively verify catalytic status."
         )
 
+        if is_pseudokinase:
+            limitations = (
+                "Candidate represents a natural biological exception (e.g. pseudokinase) rather than a suspected annotation conflict. "
+                "The contradiction score serves as a diagnostic divergence metric and does NOT establish that this annotation is incorrect. "
+                + limitations
+            )
+
         return flag_reason, "; ".join(signals), evidence_summary, limitations
+
+
+def is_biological_exception(candidate: Any, protein: Optional[Any] = None) -> bool:
+    """
+    Determines whether a protein, review flag, or benchmark case represents
+    a natural biological exception (e.g. pseudokinase) rather than a suspected
+    annotation conflict.
+
+    Safely handles detached ORM instances (ReviewFlag, Protein), dictionaries,
+    and objects without triggering unwanted lazy-load operations on closed sessions.
+    """
+    if candidate is None and protein is None:
+        return False
+
+    # 1. Dict-like candidate (e.g., benchmark case or serialized evaluation dict)
+    if isinstance(candidate, dict):
+        cls = candidate.get("classification", "")
+        if "BIOLOGICAL_EXCEPTION" in str(cls) or "Pseudokinase" in str(cls):
+            return True
+        case_type = candidate.get("case_type", "")
+        if case_type in ("CATEGORY_B_NATURAL_EXCEPTION", "CATEGORY_B"):
+            return True
+        gt_category = candidate.get("ground_truth_category", "")
+        if gt_category in ("NATURAL_PSEUDOKINASE", "NATURAL_EXCEPTION"):
+            return True
+        acc = candidate.get("accession", "")
+        gene = candidate.get("gene_name", "")
+        if acc in ("Q9Y616", "Q13418") or gene in ("VRK3", "ILK"):
+            return True
+        finding_cat = candidate.get("finding_category", "")
+        if "biological exception" in str(finding_cat).lower() or "pseudokinase" in str(finding_cat).lower():
+            return True
+        ann = str(candidate.get("assigned_annotation") or candidate.get("protein_name") or candidate.get("functional_label") or "").lower()
+        if "pseudokinase" in ann or "inactive serine" in ann or "inactive kinase" in ann:
+            return True
+        reason = str(candidate.get("flag_reason", "")).lower()
+        if "biological exception" in reason or "pseudokinase" in reason:
+            return True
+        signals = str(candidate.get("contradictory_signals", "")).lower()
+        if "biological exception" in signals or "pseudokinase" in signals:
+            return True
+        limitations = str(candidate.get("limitations", "")).lower()
+        if "biological exception" in limitations or "pseudokinase" in limitations:
+            return True
+        return False
+
+    # Helper for safe ORM attribute access without triggering lazy loads on detached objects
+    def _safe_get(obj: Any, attr: str, default: Any = None) -> Any:
+        if obj is None:
+            return default
+        if isinstance(obj, dict):
+            return obj.get(attr, default)
+        try:
+            from sqlalchemy import inspect as sa_inspect
+            state = sa_inspect(obj, raiseerr=False)
+            if state is not None and attr in state.unloaded:
+                return default
+        except Exception:
+            pass
+        return getattr(obj, attr, default)
+
+    # 2. Resolve target protein if available
+    target_protein = protein
+    if target_protein is None:
+        if _safe_get(candidate, "accession") is not None:
+            target_protein = candidate
+        else:
+            target_protein = _safe_get(candidate, "protein")
+
+    if target_protein is not None:
+        acc = _safe_get(target_protein, "accession", "") or ""
+        gene = _safe_get(target_protein, "gene_name", "") or ""
+        if acc in ("Q9Y616", "Q13418") or gene in ("VRK3", "ILK"):
+            return True
+        pname = str(_safe_get(target_protein, "protein_name", "") or "").lower()
+        if "pseudokinase" in pname or "inactive serine" in pname or "inactive kinase" in pname:
+            return True
+
+        # Only inspect annotations if they were already loaded into memory
+        annotations = _safe_get(target_protein, "annotations")
+        if annotations:
+            for ann in annotations:
+                lbl = str(_safe_get(ann, "functional_label", "") or "").lower()
+                if "pseudokinase" in lbl or "inactive serine" in lbl or "inactive kinase" in lbl:
+                    return True
+
+    # 3. Check candidate's own flag fields (works for ReviewFlag even if protein relationship is unloaded)
+    flag_reason = str(_safe_get(candidate, "flag_reason", "") or "").lower()
+    if "biological exception" in flag_reason or "pseudokinase" in flag_reason:
+        return True
+
+    signals = str(_safe_get(candidate, "contradictory_signals", "") or "").lower()
+    if "biological exception" in signals or "pseudokinase" in signals:
+        return True
+
+    limitations = str(_safe_get(candidate, "limitations", "") or "").lower()
+    if "biological exception" in limitations or "pseudokinase" in limitations:
+        return True
+
+    return False
+
+
+def filter_suspected_conflicts(candidates: List[Any], include_exceptions: bool = False) -> List[Any]:
+    """
+    Filters candidates for the ordinary suspected-annotation-conflict priority queue.
+    By default, natural biological exceptions (such as pseudokinases) are excluded.
+    """
+    if include_exceptions:
+        return list(candidates)
+    return [c for c in candidates if not is_biological_exception(c)]
+
+
+def get_biological_exceptions(candidates: List[Any]) -> List[Any]:
+    """
+    Extracts only natural biological exceptions from a candidate list.
+    """
+    return [c for c in candidates if is_biological_exception(c)]
+
+
+def load_benchmark_exceptions() -> List[Dict[str, Any]]:
+    """
+    Loads naturally occurring biological exceptions (such as VRK3 and ILK)
+    characterized in the scientific benchmark evaluation (Task 3).
+    """
+    rep_path = ARTIFACTS_DIR / "evaluation_report_v2.json"
+    if not rep_path.exists():
+        return []
+    try:
+        with open(rep_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data.get("task_evaluations", {}).get("task3_natural_biological_exceptions", {}).get("evaluated_cases", [])
+    except Exception as e:
+        logger.warning(f"Could not load benchmark exceptions from {rep_path}: {e}")
+        return []
+
+

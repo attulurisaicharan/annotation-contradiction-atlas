@@ -12,6 +12,7 @@ from sqlalchemy import or_, desc, asc
 from database.connection import get_db_session
 from database.models import Protein, ReviewFlag
 from services.reporting import ReportingService
+from services.contradiction_scoring import is_biological_exception
 from ui.styles import render_priority_badge
 
 
@@ -88,13 +89,13 @@ def render_protein_explorer():
             st.markdown(f"<div style='padding-top: 28px; color: #64748B;'>Showing page <b>{page}</b> of <b>{total_pages}</b> ({total_matching:,} matching proteins)</div>", unsafe_allow_html=True)
 
         offset = (page - 1) * page_size
-        results = query.options(joinedload(Protein.review_flags)).slice(offset, offset + page_size).all()
+        results = query.options(joinedload(Protein.review_flags).joinedload(ReviewFlag.protein)).slice(offset, offset + page_size).all()
 
         # CSV Export button
         with col_export:
             st.markdown("<div style='padding-top: 24px;'></div>", unsafe_allow_html=True)
             if total_matching > 0:
-                all_matching = query.options(joinedload(Protein.review_flags)).limit(500).all()
+                all_matching = query.options(joinedload(Protein.review_flags).joinedload(ReviewFlag.protein)).limit(500).all()
                 csv_data = ReportingService.export_proteins_to_csv(all_matching)
                 st.download_button(
                     label="Export CSV",
@@ -111,6 +112,7 @@ def render_protein_explorer():
         table_rows = []
         for p in results:
             flag = p.review_flags[0] if p.review_flags else None
+            is_bio = is_biological_exception(flag, protein=p) or is_biological_exception(p)
             prio = flag.review_priority if flag else "PENDING"
             score = f"{flag.contradiction_score:.2f}" if flag else "N/A"
             table_rows.append({
@@ -119,8 +121,9 @@ def render_protein_explorer():
                 "Protein Name": p.protein_name,
                 "Length (aa)": p.sequence_length,
                 "Status": "Reviewed" if p.reviewed else "Unreviewed",
-                "Priority": prio,
-                "Score": score,
+                "Category": "Biological Exception" if is_bio else "Standard Kinase",
+                "Priority": f"{prio} [Exception]" if is_bio and prio != "PENDING" else prio,
+                "Score": f"{score} (Diag)" if is_bio and score != "N/A" else score,
             })
 
         df_display = pd.DataFrame(table_rows)

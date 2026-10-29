@@ -70,7 +70,7 @@ class ProteinRepository:
             q = q.options(
                 joinedload(Protein.annotations),
                 joinedload(Protein.sequence_features),
-                joinedload(Protein.review_flags),
+                joinedload(Protein.review_flags).joinedload(ReviewFlag.protein),
                 joinedload(Protein.family_memberships).joinedload(ProteinFamilyMembership.family),
             )
         return q.first()
@@ -81,7 +81,7 @@ class ProteinRepository:
             q = q.options(
                 joinedload(Protein.annotations),
                 joinedload(Protein.sequence_features),
-                joinedload(Protein.review_flags),
+                joinedload(Protein.review_flags).joinedload(ReviewFlag.protein),
                 joinedload(Protein.family_memberships).joinedload(ProteinFamilyMembership.family),
             )
         return q.first()
@@ -307,7 +307,7 @@ class ReviewFlagRepository:
         return flag
 
     def get_by_protein_id(self, protein_id: int) -> Optional[ReviewFlag]:
-        return self.session.query(ReviewFlag).filter(ReviewFlag.protein_id == protein_id).first()
+        return self.session.query(ReviewFlag).options(joinedload(ReviewFlag.protein)).filter(ReviewFlag.protein_id == protein_id).first()
 
     def list_flags(
         self,
